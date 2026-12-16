@@ -18,6 +18,9 @@ on:
       - .gitattributes
       - .github/workflows/main.yml
   workflow_dispatch:
+  schedule:
+    # 11:27 Asia/Shanghai, best effort. Recheck IDs after upstream catches up.
+    - cron: '27 3 * * *'
 
 permissions:
   contents: read
@@ -44,8 +47,11 @@ jobs:
           WT_BEFORE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
         run: |
           set -euo pipefail
-          python build.py --git
-          git diff --exit-code --quiet -- units.csv
+          python build.py --git --refresh
+          git diff --exit-code --quiet -- units.csv aircraft_ids.json baseline_ids.json pending_ids.json
+          if jq -e '.source.status == "fallback"' dist/catalog-report.json >/dev/null; then
+            echo "::warning::Using cached classifications. Upstream metadata will be retried."
+          fi
           cd dist
           sha256sum -c SHA256SUMS.txt
           cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
@@ -61,14 +67,18 @@ jobs:
             dist/version-diff.json
             dist/release-notes.md
             dist/SHA256SUMS.txt
+            dist/aircraft_ids.json
+            dist/baseline_ids.json
+            dist/pending_ids.json
+            dist/catalog-report.json
           if-no-files-found: error
           overwrite: true
           retention-days: 30
 
   publish:
-    name: Publish release
+    name: Sync catalogs and publish
     needs: build
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -77,6 +87,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check out the tested main commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: true
       - name: Retrieve this run's validated files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -92,21 +108,45 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="units-$GITHUB_SHA"
-          head_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          head_sha=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
           if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
             echo "main has advanced. Kept the artifact and skipped this stale release." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft > release-state.json 2>/dev/null; then
-            if jq -e '.isDraft == true' release-state.json >/dev/null; then
+          # Never amend the source commit or force push. A concurrent push wins.
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          source_hash=$(jq -er '.input_sha256' catalog-report.json)
+          test "$(sha256sum ../units.csv | cut -d' ' -f1)" = "$source_hash"
+          for file in aircraft_ids.json baseline_ids.json pending_ids.json; do
+            test ! -L "../$file"
+            jq -e 'type == "array" and all(.[]; type == "string")' "$file" >/dev/null
+            cp "$file" "../$file"
+          done
+          git -C .. add -- aircraft_ids.json baseline_ids.json pending_ids.json
+          if ! git -C .. diff --cached --quiet; then
+            git -C .. -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "Sync WT unit catalogs" -- aircraft_ids.json baseline_ids.json pending_ids.json
+            git -C .. push origin HEAD:refs/heads/main
+            echo "Catalogs updated on main." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          release_sha=$(git rev-parse HEAD)
+          tag="units-$release_sha"
+          latest=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [[ "$latest" != "$release_sha" ]]; then
+            echo "A newer main commit superseded this build." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if state=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft 2>/dev/null); then
+            if jq -e '.isDraft == true' <<< "$state" >/dev/null; then
               echo "::error::A draft already exists for $tag. Check the draft and its assets before retrying."
               exit 1
             fi
             echo "Release $tag already exists. No changes made." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "WT units · ${GITHUB_SHA:0:12}" --notes-file release-notes.md --latest \
-            units.csv units.zip units.report.json version-diff.md version-diff.json release-notes.md SHA256SUMS.txt
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$release_sha" \
+            --title "WT units · ${release_sha:0:12}" --notes-file release-notes.md --latest \
+            units.csv units.zip units.report.json version-diff.md version-diff.json release-notes.md SHA256SUMS.txt \
+            aircraft_ids.json baseline_ids.json pending_ids.json catalog-report.json
           echo "[Download this release]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag)" >> "$GITHUB_STEP_SUMMARY"
