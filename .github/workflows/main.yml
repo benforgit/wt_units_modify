@@ -1,29 +1,112 @@
-name: run main.py
+name: Build WT units
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [main]
+    paths:
+      - units.csv
+      - '*.py'
+      - '*.json'
+      - .gitattributes
+      - .github/workflows/main.yml
   pull_request:
-    branches: [ "main" ]
+    branches: [main]
+    paths:
+      - units.csv
+      - '*.py'
+      - '*.json'
+      - .gitattributes
+      - .github/workflows/main.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
+    name: Test and build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v3
-    - uses: actions/setup-python@v4
-      with:
-        python-version: '3.10' 
-    - run: python main.py
-          
-    - name: commit files
-      run: |
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
-          git commit -a -m "Add changes" --allow-empty
-          
-    - name: push changes
-      uses: ad-m/github-push-action@master
-      with:
-        github_token: ${{ secrets.GITHUB_TOKEN }}
-        branch: main 
+      - name: Check out full version history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Run tests
+        run: python -m unittest discover -v
+      - name: Generate files and compare versions
+        env:
+          WT_BEFORE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        run: |
+          set -euo pipefail
+          python build.py --git
+          git diff --exit-code --quiet -- units.csv
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Save validated files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wt-units-${{ github.run_id }}
+          path: |
+            dist/units.csv
+            dist/units.zip
+            dist/units.report.json
+            dist/version-diff.md
+            dist/version-diff.json
+            dist/release-notes.md
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  publish:
+    name: Publish release
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: wt-units-release-main
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Retrieve this run's validated files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wt-units-${{ github.run_id }}
+          path: dist
+          digest-mismatch: error
+      - name: Verify checksums
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS.txt
+      - name: Release the current main revision once
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="units-$GITHUB_SHA"
+          head_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+            echo "main has advanced. Kept the artifact and skipped this stale release." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft > release-state.json 2>/dev/null; then
+            if jq -e '.isDraft == true' release-state.json >/dev/null; then
+              echo "::error::A draft already exists for $tag. Check the draft and its assets before retrying."
+              exit 1
+            fi
+            echo "Release $tag already exists. No changes made." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "WT units · ${GITHUB_SHA:0:12}" --notes-file release-notes.md --latest \
+            units.csv units.zip units.report.json version-diff.md version-diff.json release-notes.md SHA256SUMS.txt
+          echo "[Download this release]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag)" >> "$GITHUB_STEP_SUMMARY"
