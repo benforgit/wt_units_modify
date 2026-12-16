@@ -12,6 +12,7 @@ from pathlib import Path
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 import main
+import catalog
 import version_diff as diff
 
 ROOT = Path(__file__).resolve().parent
@@ -68,9 +69,19 @@ def archive(csv_bytes):
     return buf.getvalue()
 
 
-def build(current, previous, settings, *, target, base, reason):
+def build(current, previous, settings, *, target, base, reason, sync=None):
+    original = settings
+    if sync is not None:
+        settings, maintenance = catalog.update(current, original, *sync)
     out, report = main.process(current, settings)
-    delta = diff.compare(current, previous, settings, target=target, base=base, reason=reason)
+    # IDs removed in the new version must retain the prior aircraft classification in the diff.
+    cfg, air, baseline, aliases, custom = settings
+    comparison = cfg, air | (original[1] - baseline), original[2], aliases, custom
+    delta = diff.compare(current, previous, comparison, target=target, base=base, reason=reason)
+    if sync is not None:
+        delta["catalog"] = maintenance
+        report["new_ids"] = maintenance["added_ids"]
+        report["pending_ids"] = maintenance["pending"]
     files = {
         "units.csv": out,
         "units.zip": archive(out),
@@ -79,13 +90,15 @@ def build(current, previous, settings, *, target, base, reason):
         "version-diff.md": diff.markdown(delta, report).encode("utf-8"),
         "release-notes.md": diff.summary(delta, report).encode("utf-8")
     }
+    if sync is not None:
+        files.update(catalog.export(settings, maintenance))
     files["SHA256SUMS.txt"] = "".join(
         f"{hashlib.sha256(content).hexdigest()}  {name}\n"
         for name, content in sorted(files.items())).encode("ascii")
     return files
 
 
-def run(root, previous_path=None, use_git=False, before=None):
+def run(root, previous_path=None, use_git=False, before=None, refresh=False, tags_file=None):
     current = (root / "units.csv").read_bytes()
     target = hashlib.sha256(current).hexdigest()[:12]
     if previous_path is not None:
@@ -97,7 +110,10 @@ def run(root, previous_path=None, use_git=False, before=None):
         previous, base, reason = previous_version(root, current, before)
     else:
         previous, base, reason = None, None, "本地单文件构建，没有指定旧版。"
-    files = build(current, previous, main.load_settings(root), target=target, base=base, reason=reason)
+    sync = None
+    if refresh or tags_file is not None:
+        sync = (catalog.rules(root), catalog.get_snapshot(tags_file))
+    files = build(current, previous, main.load_settings(root), target=target, base=base, reason=reason, sync=sync)
     dest = root / "dist"
     main.require(not dest.is_symlink(), "dist 不应是符号链接")
     for name in files:
@@ -115,5 +131,8 @@ if __name__ == "__main__":
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument("--previous", type=Path, help="上一版原始 CSV")
     sources.add_argument("--git", action="store_true", help="从 Git 主线历史查找先前版本")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--refresh", action="store_true", help="从公开数据更新飞机清单，输出到 dist")
+    mode.add_argument("--tags-file", type=Path, help="改用本地 unittags.blkx 快照")
     args = parser.parse_args()
-    print(run(ROOT, args.previous, args.git, os.environ.get("WT_BEFORE")))
+    print(run(ROOT, args.previous, args.git, os.environ.get("WT_BEFORE"), args.refresh, args.tags_file))

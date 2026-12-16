@@ -28,11 +28,15 @@ all      处理全部可分组的单位，会影响其他模式，请按需选�
    根据同组缺档、相邻记录和多语言内容推断为 _2，未在客户端验证。
    若想保留这两条原文，可从 aliases.json 删除相应映射后用原始文件重跑。
    标准键同时存在或目标缺少 _0 和 _shop 时，保留旧键，记入 aliases_skipped。
-3. 版本更新后查看报告。new_ids 为相对 baseline_ids.json 新增的单位 ID，
-   missing_aircraft 为清单中缺失的飞机，missing_fields 为缺少的后缀。
-   新版陌生 ID 在 aircraft 模式下默认跳过。确认新飞机后将主体加入
-   aircraft_ids.json。确认过的新增 ID 可同步加入 baseline_ids.json 消除提示。
-   基准清单只用于比对。修改它不会扩大处理范围。两个文件均为 JSON 字符串数组。
+3. Actions 会维护 aircraft_ids.json、baseline_ids.json 和 pending_ids.json。
+   三份清单均是 JSON 字符串数组。日常更新只需上传根目录的原始 units.csv。
+   如果确实需要固定某个例外，请在 catalog_rules.json 的 include 或 exclude 添加
+   精确 ID 主体。两组不能重叠。明确排除的特殊类别优先于 include。
+   默认 include 收录 57 个初始版本已确认、但上游缺少同名条目的飞机 ID。
+   分类规则按本次 CSV 中实际存在的分组生效，未出现的 ID 不会凭空创建。
+   对上游缺失的旧飞机沿用之前清单的结果。未知新增单位在默认模式下保留原文。
+   新清单只在验证成功并确认分支仍为待发布版本后回写。清单文件不必手动修改。
+   只有 build.py --refresh 或 --tags-file 会重新分类，main.py 使用本地现有清单。
 4. fallbacks 记录名称回退，no_source 记录找不到有效来源的语言，
    source_counts 按单位和语言计数。changed_cells 为实际更改的字段数。
    input_sha256 和 output_sha256 可用于确认文件版本。
@@ -50,9 +54,16 @@ CSV 文件与报告分别使用临时文件写入、核对后替换。
 
 来源与范围
 ----------
-基于 https://github.com/benforgit/wt_units_modify 的 b69b4ac 版本重写。
-原项目许可见 LICENSE。飞机清单由附件中的 ID 与下列飞行模型文件名交叉比对，
+本版基于 https://github.com/benforgit/wt_units_modify 的 6ee4130 版本。
+原项目许可见 LICENSE。初始飞机清单由原版 CSV 中的 ID 与下列飞行模型文件名交叉比对，
 再排除非固定翼条目并人工补入 19 个缺少同名模型文件的语言条目。
 https://github.com/gszabi99/War-Thunder-Datamine/tree/master/aces.vromfs.bin_u/gamedata/flightmodels
 比对时目录树标识为 545b9a404956bf7f5ecbf18ef19673a362d41189。
 清单统计按语言 ID 分组，包含变体，并不等同于可在空战历史模式中使用的机型数。
+
+自动分类来源
+------------
+https://github.com/gszabi99/War-Thunder-Datamine/blob/master/char.vromfs.bin_u/config/unittags.blkx
+这是社区整理的数据。构建时只读取 JSON，无需向上游上传任何语言文件。
+catalog-report.json 记录分类快照的 SHA-256、状态、增加和移除的 ID、保留的
+历史分类、例外项和重试队列。source.status 为 fallback 表明暂时使用了历史结果。
