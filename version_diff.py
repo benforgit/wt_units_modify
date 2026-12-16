@@ -122,8 +122,13 @@ def summary(diff, report):
                   "", f"已有分组中，所选语言的名称发生变化的有 **{s['changed_name_groups']}** 组。"]
     else:
         lines += ["本次仅记录快照，没有可用的旧版对照。详见差异报告。"]
-    lines += ["", f"静态基准清单外有 **{len(diff['not_in_catalog'])}** 个 ID，"
-              f"缺少名称字段的选中组有 **{len(report['missing_fields'])}** 个。",
+    if "catalog" in diff:
+        cat = diff["catalog"]
+        lines += ["", f"本次清单含 **{cat['aircraft']:,}** 个飞机 ID。新增 {len(cat['added_aircraft'])} 个，"
+                  f"移除 {len(cat['removed_aircraft'])} 个，待分类 **{len(cat['pending'])}** 个。"]
+        if cat["source"]["status"] == "fallback":
+            lines += ["", "**上游数据暂时不可用。** 已沿用已知分类，后续任务会重试。"]
+    lines += ["", f"缺少名称字段的选中组有 **{len(report['missing_fields'])}** 个。",
               "", "游戏文件请下载 units.csv 或解压 units.zip。更新前请备份原文件。"]
     return "\n".join(lines) + "\n"
 
@@ -168,10 +173,20 @@ def markdown(diff, report):
             table(lines, ["列名", "变化字段数"], list(diff["changed_by_column"].items()))
         lines += ["", "完整增删键和所有共同列的逐字段变化见 version-diff.json。"
                   "表中隐藏零宽空格，字段内换行显示为 ↵。JSON 保留原文。"]
-    lines += ["", "## 需要复核的项目", "",
-              "以下 ID 相对 baseline_ids.json 统计，独立于上述两版差异。"
-              "新 ID 需要人工核实类别，默认只处理 aircraft_ids.json 中的飞机。", ""]
-    lines += ["- " + safe(k) for k in diff["not_in_catalog"]] or ["本次没有基准清单外的 ID。"]
+    if "catalog" in diff:
+        cat = diff["catalog"]
+        lines += ["", "## 清单自动维护", "",
+                  "本节比较构建前后的分类清单。即使游戏原文未变，上游补全分类时也可能有新增飞机。"
+                  "默认飞机模式保留待分类单位的原文，后续自动重试。"]
+        for title, field in [("新增飞机", "added_aircraft"), ("移除飞机", "removed_aircraft"),
+                             ("本次已解决", "resolved"), ("待分类", "pending")]:
+            items = cat[field]
+            lines += ["", f"### {title}（{len(items)}）", ""]
+            lines += ["- " + safe(k) for k in items] or ["无。"]
+        lines += ["", "上游状态、数据指纹及完整清单变更见 catalog-report.json。"]
+    else:
+        lines += ["", "## 相对本地基准新增的 ID", ""]
+        lines += ["- " + safe(k) for k in diff["not_in_catalog"]] or ["无。"]
     if report["missing_fields"]:
         lines += ["", "### 缺少原始字段的选中单位"]
         table(lines, ["分组 ID", "缺少字段"],
